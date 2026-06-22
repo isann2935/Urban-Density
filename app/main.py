@@ -3,9 +3,10 @@ import cv2
 import base64
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from contextlib import asynccontextmanager
-from ultralytics import YOLO
 from app.routers import streams, history, alerts, users  # <-- Tambahkan 'users' di sini
-from app.services.clustering import DensityAnalyzer
+from app.services.yolo_worker import YOLOWorker
+from app.services.density import AlertStatus
+from app.services.retrain_service import retrain_scheduler
 from app.db.asyncpg_client import init_db_pool, close_db_pool, get_db_pool
 from fastapi.middleware.cors import CORSMiddleware
 # --- Fungsi Kasir (Simpan ke Supabase) ---
@@ -27,12 +28,19 @@ async def save_to_db(payload, counts):
         )
 
         # 2. Kalau Bahaya, Simpan ke Alerts
-        if payload["density_status"] in ["High Density", "Anomaly"]:
+        # Petakan status internal -> nilai yang diizinkan CHECK constraint DB
+        # (kolom alerts.alert_type hanya menerima 'High Density' atau 'Anomaly')
+        ALERT_TYPE_MAP = {
+            "TRAFFIC_ALERT": "High Density",
+            "CROWD_ALERT": "Anomaly",
+        }
+        if payload["alert_status"] in ALERT_TYPE_MAP:
+            alert_type = ALERT_TYPE_MAP[payload["alert_status"]]
             query_alert = """
             INSERT INTO alerts (traffic_history_id, stream_id, alert_type, alert_message)
             VALUES ($1, $2, $3, $4)
             """
-            await pool.execute(query_alert, hist_id, payload["stream_id"], payload["density_status"], payload["alert"]["message"])
+            await pool.execute(query_alert, hist_id, payload["stream_id"], alert_type, f"🚨 {alert_type}")
 
     except Exception as e:
         print(f"❌ DATABASE ERROR: {e}")
@@ -41,7 +49,22 @@ async def save_to_db(payload, counts):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db_pool()
+
+    # Jadwalkan retraining otomatis (tiap 6 jam, guard >500 record baru).
+    # Saat model selesai di-retrain, analyzer pada worker dimuat ulang
+    # otomatis tanpa perlu restart server.
+    retrain_task = asyncio.create_task(
+        retrain_scheduler(on_retrained=worker.cluster_analyzer.reload)
+    )
+
     yield
+
+    retrain_task.cancel()
+    try:
+        await retrain_task
+    except asyncio.CancelledError:
+        pass
+
     await close_db_pool()
 
 app = FastAPI(title="Urban Density Monitor API", lifespan=lifespan)
@@ -62,8 +85,7 @@ app.include_router(history.router)
 app.include_router(alerts.router)
 app.include_router(users.router)
 
-analyzer = DensityAnalyzer()
-model = YOLO("yolov8n.pt")
+worker = YOLOWorker()
 
 @app.get("/")
 def read_root():
@@ -106,73 +128,72 @@ async def websocket_endpoint(websocket: WebSocket, stream_id: str):
 
     try:
         while True:
+
             if not cap.isOpened():
                 print("🔄 Reconnecting ke CCTV...")
-# ... (Biarkan sisa kode ke bawahnya persis sama seperti sebelumnya) ...                cap = cv2.VideoCapture(stream_url)
+                cap = cv2.VideoCapture(stream_url)
                 await asyncio.sleep(2)
                 continue
 
             ret, frame = cap.read()
+
             if not ret:
-                print("⚠️ Sinyal CCTV putus (Frame kosong)! Coba sambung ulang...")
+                print("⚠️ Sinyal CCTV putus!")
                 cap.release()
-                await asyncio.sleep(2) # Tunggu 2 detik sebelum nyambung lagi
+                await asyncio.sleep(2)
                 continue # Langsung lompat ke putaran awal, jangan ke bawah
 
             # A. Koki YOLO Menganalisis Frame
-            results = model(frame, classes=[0, 2, 3, 5, 7], verbose=False)
+            # ==================================================
+            # YOLO11s WORKER
+            # ==================================================
 
-            counts = {"person": 0, "motorcycle": 0, "car": 0, "bus": 0, "truck": 0}
+            result, detections = worker.process_frame(
+                frame
+            )
 
-            # Hitung per kelas
-            for box in results[0].boxes:
-                cid = int(box.cls[0])
-                if cid == 0: counts["person"] += 1
-                elif cid == 2: counts["car"] += 1
-                elif cid == 3: counts["motorcycle"] += 1
-                elif cid == 5: counts["bus"] += 1
-                elif cid == 7: counts["truck"] += 1
+            annotated_frame = worker.draw_annotations(
+                frame,
+                detections,
+                result
+            )
 
-            vehicle_total = counts["motorcycle"] + counts["car"] + counts["bus"] + counts["truck"]
+            payload = worker.build_payload(
+                annotated_frame,
+                result
+            )
 
-            # B. Ahli Gizi (Clustering) Tentukan Status
-            analysis = analyzer.analyze(counts["person"], vehicle_total)
+            if payload is None:
+                continue
 
-            # C. Plating! (Gambar kotak Bounding Box)
-            annotated_frame = results[0].plot()
+            payload["stream_id"] = stream_id
 
-            # D. Ubah Gambar jadi Base64 biar bisa dikirim lewat teks
-            _, buffer = cv2.imencode('.jpg', annotated_frame)
-            frame_b64 = base64.b64encode(buffer).decode('utf-8')
+            counts = {
+                "person":
+                    result["person_count"],
 
-            # E. Siapkan Struk Laporan
-            payload = {
-                "type": "frame_update",
-                "stream_id": stream_id,
-                "counts": counts,
-                "person_vehicle_ratio": analysis["ratio"],
-                "density_status": analysis["status"],
-                # Biarkan nama lama untuk jaga-jaga
-                "frame_base64": frame_b64,
-                # 👇 TAMBAHAN BARU: Kasih nama 'frame' plus awalan Base64 biar FE tinggal telan!
-                "frame": f"data:image/jpeg;base64,{frame_b64}"
+                "motorcycle":
+                    result["vehicle_counts"]["motorcycle"],
+
+                "car":
+                    result["vehicle_counts"]["car"],
+
+                "bus":
+                    result["vehicle_counts"]["bus"],
+
+                "truck":
+                    result["vehicle_counts"]["truck"]
             }
 
-            # Jika bahaya, tambahkan alarm merah/oranye!
-            if analysis["status"] in ["High Density", "Anomaly"]:
-                payload["alert"] = {
-                    "triggered": True,
-                    "type": analysis["status"],
-                    "message": f"🚨 {analysis['status'].upper()} DETECTED!"
-                }
+            await save_to_db(
+                payload,
+                counts
+            )
 
-            # --- F. Kasir Mencatat ke Database! ---
-            await save_to_db(payload, counts)
+            await websocket.send_json(
+                payload
+            )
 
-            # G. Pelayan Ngirim Makanan ke Meja (Kirim ke Next.js)
-            await websocket.send_json(payload)
-
-            # H. Polisi Tidur (Biar CPU/GPU kamu gak meledak)
             await asyncio.sleep(0.03)
 
     except WebSocketDisconnect:

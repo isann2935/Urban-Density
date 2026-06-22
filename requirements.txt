@@ -4,3 +4,16 @@ ultralytics
 opencv-python-headless
 scikit-learn
 asyncpg
+
+
+supervision #tambahan
+numpy       #tambahan
+joblib      #tambahan
+
+# --- PyTorch CUDA (GPU) ---
+# JANGAN install torch langsung dari PyPI (itu versi CPU-only "+cpu").
+# Untuk GPU NVIDIA (cth. RTX 5060 / Blackwell, driver CUDA <= 13.1) pasang build cu130:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
+# Verifikasi: python -c "import torch; print(torch.cuda.is_available())"  -> harus True
+torch       #install via index-url cu130 di atas, bukan PyPI
+torchvision #install via index-url cu130 di atas, bukan PyPI
